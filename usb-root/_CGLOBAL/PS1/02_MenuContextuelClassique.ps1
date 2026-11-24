@@ -11,24 +11,33 @@ try {
 
     Write-Log "Configuration du menu contextuel classique"
 
-    $RegKey = "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"
+    $RegKeys = @(
+        "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32",
+        "HKCU:\Software\Classes\CLSID\{51668040-5e31-4023-bbe3-149163bd80f1}\InprocServer32"
+    )
 
-    New-Item -Path $RegKey -Force | Out-Null
+    foreach ($RegKey in $RegKeys) {
 
-    Set-ItemProperty `
-        -Path $RegKey `
-        -Name "(Default)" `
-        -Value "" `
-        -Force
+        Write-Log "Configuration de la clé : $RegKey"
 
-    $Value = (Get-ItemProperty -Path $RegKey)."(default)"
+        New-Item -Path $RegKey -Force | Out-Null
 
-    if ($null -ne $Value -and $Value -ne "") {
-        throw "Vérification échouée"
+        Set-ItemProperty `
+            -Path $RegKey `
+            -Name "(Default)" `
+            -Value "" `
+            -Force
+
+        $Value = (Get-ItemProperty -Path $RegKey)."(default)"
+
+        if ($null -ne $Value -and $Value -ne "") {
+            throw "Vérification échouée pour la clé : $RegKey"
+        }
+
+        Write-Log "Vérification OK : $RegKey" "OK"
     }
 
-    Write-Log "Vérification OK" "OK"
-    Write-Log "Configuration terminée" "OK"
+    Write-Log "Configuration du menu contextuel classique terminée" "OK"
 
 }
 catch {
