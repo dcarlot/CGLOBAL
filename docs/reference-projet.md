@@ -1,6 +1,7 @@
 # CGLOBAL - Référence Projet
 
 **Version : Octobre 2026**  
+**Révision documentaire : 2026-12-14 (audit statique, voir `audit-cglobal.md`)**  
 **Auteur : David Carlot**  
 **Projet : CGLOBAL**  
 **Plateforme cible : Windows 11 (24H2 / 25H2)**
@@ -43,22 +44,23 @@
     - [9.3 Maintenance et support](#93-maintenance-et-support)
     - [9.4 Script retiré du périmètre actif](#94-script-retiré-du-périmètre-actif)
   - [10. Focus sur les scripts spécifiques ↑](#10-focus-sur-les-scripts-spécifiques-)
-    - [10.1 12_ConfigurerProfilParDefaut.ps1](#101-12_configurerprofilpardefautps1)
-    - [10.2 18_AssociationsFichiers.ps1 (abandonné)](#102-18_associationsfichiersps1-abandonné)
-    - [10.3 19_MisesAJourConstructeur.ps1](#103-19_misesajourconstructeurps1)
+    - [10.1 12\_ConfigurerProfilParDefaut.ps1](#101-12_configurerprofilpardefautps1)
+    - [10.2 18\_AssociationsFichiers.ps1 (abandonné)](#102-18_associationsfichiersps1-abandonné)
+    - [10.3 19\_MisesAJourConstructeur.ps1](#103-19_misesajourconstructeurps1)
       - [Lenovo](#lenovo)
       - [Dell](#dell)
+      - [Autres constructeurs](#autres-constructeurs)
       - [Choix utilisateur](#choix-utilisateur)
-    - [10.4 20_DesinstallationMcAfee.ps1 (en développement)](#104-20_desinstallationmcafeeeps1-en-développement)
+    - [10.4 20\_DesinstallationMcAfee.ps1 (en développement)](#104-20_desinstallationmcafeeps1-en-développement)
       - [Stratégie prévue](#stratégie-prévue)
-      - [Dossier tools\mccleaner](#dossier-toolsmccleaner)
+      - [Dossier tools\\mccleaner](#dossier-toolsmccleaner)
       - [Points à finaliser avant validation](#points-à-finaliser-avant-validation)
-    - [10.5 Run_Selective.ps1 + Run_Selective.cmd](#105-run_selectiveps1--run_selectivecmd)
+    - [10.5 Run\_Selective.ps1 + Run\_Selective.cmd](#105-run_selectiveps1--run_selectivecmd)
       - [Fonctionnalités principales](#fonctionnalités-principales)
       - [Gestion DPI-Aware et 4K](#gestion-dpi-aware-et-4k)
       - [Gestion de la connectivité](#gestion-de-la-connectivité)
       - [Conservation ou suppression du profil Wi-Fi](#conservation-ou-suppression-du-profil-wi-fi)
-    - [10.6 Persistance de la sélection — Run_Selective.sel](#106-persistance-de-la-sélection--run_selectivesel)
+    - [10.6 Persistance de la sélection — Run\_Selective.sel](#106-persistance-de-la-sélection--run_selectivesel)
     - [10.7 Fichier de session — CGLOBAL.Session.json](#107-fichier-de-session--cglobalsessionjson)
   - [11. Journalisation ↑](#11-journalisation-)
   - [12. Conventions de développement ↑](#12-conventions-de-développement-)
@@ -118,19 +120,21 @@ Chaque script est autonome, mais suit les mêmes conventions :
         │   ├── 00_ModeDeploiement.ps1
         │   ├── ...
         │   └── 99_FinDeploiement.ps1
-        ├── installers
-        │   └── Dossier d'installation des applis via Winget
+        ├── installers                  # Cache WinGet (P11 du .gitignore : non versionné, régénéré)
         ├── tools
         │   └── mccleaner
-        │       └── Contenu extrait de MCPR.exe (mccleanup.exe, master.ini, .wse, ...)
-        ├── wifi.secret
+        │       ├── master.ini, .wse, dossiers de composants
+        │       └── mccleanup.exe       # Binaire exclu de Git (*.exe) ; à embarquer hors Git ou télécharger au secours
+        ├── wifi.secret                 # Interdit au suivi Git ; voir §7.6
         └── autres fichiers du kit
 
-Le fichier `Run_Selective.cmd` est lancé depuis la clé USB et détecte automatiquement son propre emplacement.
+Le fichier `Run_Selective.cmd` est lancé depuis la racine de la clé USB (`usb-root\Run_Selective.cmd`) et détecte automatiquement son propre emplacement.
 
-> **Note** : l’ancien `Run_Install.cmd` n’est plus utilisé. Il est remplacé par `Run_Selective.cmd`, seul point d’entrée actif du projet.
+> **Note** : l’ancien `Run_Install.cmd` n’existe plus dans le dépôt. `Run_Selective.cmd` est le seul point d’entrée actif. Les références historiques à `Run_Install.cmd` dans les documents et commentaires doivent être purgées.
 
-> ⚠️ Le dossier `tools\mccleaner` n’est utilisé que par le script 20, actuellement **non fonctionnel**. Sa présence dans le kit n’est pas requise pour les scripts validés.
+> ⚠️ Le dossier `tools\mccleaner` n’est utilisé que par le script 20, actuellement **non fonctionnel**. Son exécutable `mccleanup.exe` n’est pas versionné (règle `*.exe` du `.gitignore`) : en l’absence du binaire sur la clé, le script ne peut pas fonctionner hors ligne. Voir §10.4.
+
+> ℹ️ Le dossier `installers\` (cache des installeurs WinGet et de TeamViewer QS) est exclu de Git. Il est reconstruit sur le poste par les scripts 15 et 16, puis recopié sur la clé USB.
 
 ### Sur le poste cible
 
@@ -334,6 +338,8 @@ Objectifs :
 - permettre la suppression du profil invité ;
 - limiter l’exposition des informations d’accès réseau.
 
+> 🔒 **Consigne de sécurité (audit 2026-12-14)** : le fichier `wifi.secret` doit rester **hors Git**. Bien que listé dans `.gitignore`, il était encore indexé au moment de l’audit (`git ls-files`). Appliquer `git rm --cached usb-root/_CGLOBAL/wifi.secret`, purger l’historique du dépôt public et changer le mot de passe du réseau invité. Le fichier n’est jamais recopié sur `C:` par le batch.
+
 ---
 
 ## 8. Compatibilité affichage et DPI [↑](#table-des-matières)
@@ -379,10 +385,10 @@ L’intégralité du contenu doit rester visible sans redimensionnement manuel, 
 | `05_BarreTachesGauche.ps1` | Aligne la barre des tâches à gauche. |
 | `06_RechercheBarreTaches.ps1` | Configure la recherche dans la barre des tâches. |
 | `07_MasquerVueTaches.ps1` | Masque le bouton Vue des tâches. |
-| `08_MasquerWidgets.ps1` | Masque les Widgets. |
-| `09_MSStoreBarreTache.ps1` | Retire l’épinglage du Microsoft Store dans la barre des tâches. |
-| `10_DesactiverReprendre.ps1` | Désactive la reprise automatique des applications. |
-| `11_ConfidentialiteLocalisation.ps1` | Configure les paramètres de confidentialité et de localisation Windows. |
+| `08_MasquerWidgets.ps1` | Désinstalle le package Windows Web Experience Pack (Widgets) et bloque sa réinstallation. **Statut indicatif : à reprendre.** |
+| `09_MSStoreBarreTache.ps1` | Retire l’épinglage du Microsoft Store dans la barre des tâches et bloque son réépinglage par stratégie. |
+| `10_DesactiverReprendre.ps1` | Désactive la reprise automatique des applications au redémarrage. **À vérifier : la valeur de registre utilisée doit être confirmée sur 24H2/25H2 (voir audit P1-1).** |
+| `11_ConfidentialiteLocalisation.ps1` | Configure la confidentialité de la localisation. **À vérifier : la bascule principale « autoriser les applications à accéder à la localisation » doit être contrôlée (voir audit P1-2).** |
 | `12_ConfigurerProfilParDefaut.ps1` | Personnalise le profil utilisateur par défaut. |
 | `13_NumLockDemarrage.ps1` | Active le verrouillage numérique au démarrage. |
 
@@ -436,6 +442,12 @@ Le script prend en charge les outils constructeur suivants.
 
 - Dell Command Update.
 
+#### Autres constructeurs
+
+- **HP** : détecté mais non pris en charge (log WARN, aucune action).
+- **ASUS** : détecté mais non pris en charge (log WARN, aucune action).
+- Autre constructeur : WARN et sortie sans action.
+
 #### Choix utilisateur
 
     Oui     = Toutes les mises à jour
@@ -461,13 +473,17 @@ Script en cours de rédaction, **non fonctionnel à ce jour**. Il est présent d
 
 #### Dossier tools\mccleaner
 
-Contient le contenu extrait de `MCPR.exe` (dossier `$1`) : `mccleanup.exe`, `master.ini`, les `.wse`, les sous-dossiers, etc.
+Le dossier est censé contenir le contenu extrait de `MCPR.exe` (dossier `$1`) : `mccleanup.exe`, `master.ini`, les `.wse`, les sous-dossiers, etc.
+
+> ⚠️ **État constaté (audit 2026-12-14)** : le dépôt ne versionne pas `mccleanup.exe` (règle `*.exe` du `.gitignore`). Seuls les fichiers de configuration sont présents. Le script ne peut donc pas s’exécuter hors ligne tant que le binaire n’est pas fourni hors Git (clé USB) ou récupéré par le secours réseau.
 
 Ordre de recherche au moment de l’exécution :
 
 1. disque local (`C:\_CGLOBAL\tools\mccleaner`) ;
 2. clé USB (`X:\_CGLOBAL\tools\mccleaner`) ;
 3. (secours) téléchargement de `MCPR.exe` + extraction avec 7-Zip, puis sauvegarde sur la clé USB.
+
+Le secours réseau suppose une connectivité Internet **et** la présence de 7-Zip (souvent installé par le script 15) ; il ne couvre donc pas un poste isolé sans préparation.
 
 #### Points à finaliser avant validation
 
@@ -545,7 +561,7 @@ Le fichier :
 
     C:\_CGLOBAL\CGLOBAL.Session.json
 
-est utilisé uniquement en mode **Prévalidé**. Il centralise les décisions utilisateur collectées avant le lancement (Office, OneDrive, MAJ constructeur, renommage, mot de passe local, fin de déploiement, Wi-Fi invité).
+est utilisé de façon principale en mode **Prévalidé** (les décisions y sont précollectées). Il est également créé en mode **Silencieux** pour porter les choix prudents par défaut, et en mode Interactif sans blob de mot de passe. Il centralise les décisions (Office, OneDrive, MAJ constructeur, renommage, mot de passe local, fin de déploiement, Wi-Fi invité).
 
 Il est :
 
@@ -553,6 +569,8 @@ Il est :
 - transmis aux scripts enfants via la variable d’environnement `CGLOBAL_SESSION_FILE` ;
 - lu par le module commun (`Get-CGlobalSessionConfig` / `Get-CGlobalDecision`) ;
 - supprimé en fin de session, ainsi que les variables d’environnement associées.
+
+> Note de sécurité : le blob du mot de passe local (`LocalPasswordBlob`) est chiffré par DPAPI (`ConvertFrom-SecureString`) : il est lié à l’utilisateur et à la machine qui l’a produit. Ne pas exporter ce fichier hors du poste de déploiement.
 
 ---
 
@@ -591,10 +609,10 @@ Les scripts doivent respecter les règles suivantes :
 - utilisation du module commun ;
 - journalisation systématique ;
 - gestion d’erreurs avec `try` / `catch` ;
-- encodage UTF-8 ;
+- encodage **UTF-8 avec BOM** pour les fichiers `.ps1` (PowerShell 5.1 lit les fichiers sans BOM en ANSI et corrompt les accents) ; les `.cmd` sont à enregistrer en ANSI/CP850 ou sans accents ;
 - nomenclature homogène ;
 - code idempotent lorsque cela est possible ;
-- codes de sortie explicites, généralement `0` en cas de succès et `1` en cas d’erreur ;
+- codes de sortie explicites : `0` en cas de succès, `1` en cas d’erreur bloquante (les avertissements non bloquants restent en `0` mais sont tracés `WARN`) ;
 - utilisation des fonctions communes pour les fenêtres et popups ;
 - absence de stockage local durable des informations sensibles lorsqu’une gestion temporaire est possible.
 
@@ -606,7 +624,7 @@ Les scripts doivent respecter les règles suivantes :
 - **Valider le mode Prévalidé** : un dernier test de bout en bout reste à effectuer.
 - **Tester le mode Silencieux** : implémenté mais non testé à ce jour.
 - **Abandon de `18_AssociationsFichiers.ps1`** : les restrictions Microsoft empêchent une gestion pérenne des associations de fichiers.
-- **Retrait de `Run_Install.cmd`** des documents et du dépôt (remplacé par `Run_Selective.cmd`).
+- **Purger les dernières références à `Run_Install.cmd`** dans les documents et commentaires (`README.md`, `.copilot-instructions.md`, en-têtes de scripts) : le fichier binaire n’existe plus dans le dépôt, `Run_Selective.cmd` étant seul point d’entrée.
 - Harmonisation continue des scripts avec le module commun.
 - Extension des contrôles de cohérence avant exécution.
 - Renforcement de la documentation fonctionnelle de chaque script.
