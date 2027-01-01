@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 #Requires -RunAsAdministrator
 
 <#
@@ -9,8 +9,15 @@
 .NOTES
  A executer en tant qu'administrateur (elevation requise).
 
- VERSION CORRIGEE : Support du mode Prevalidé / Silencieux via
- Get-CGlobalDecision -Key 'ManufacturerUpdate'
+ VERSION CORRIGEE v2 (2026-12-30) :
+  - Pre-flight horloge / services / sante des sources winget avant tout appel.
+  - Lenovo Commercial Vantage (source msstore) : best-effort, jamais bloquant
+    (erreur winget 0x8A15005E = certificat non epingle, inspection TLS ou
+    horloge fausse ; le package n'est pas indispensable aux mises a jour).
+  - Lenovo System Update (tvsu.exe) : installeur local hors-ligne en
+    priorite, puis winget --source winget (insensible a la panne msstore).
+  - Dell Command Update : meme pre-flight et meme retry.
+  - Modes Prevalide / Silencieux via Get-CGlobalDecision -Key ManufacturerUpdate.
 #>
 
 $ErrorActionPreference = 'Stop'
@@ -73,22 +80,120 @@ function Test-WingetAvailable {
     Write-Log 'Winget détecté' 'OK'
 }
 
-function Install-WingetPackage {
+# ============================================================
+# PRE-FLIGHT : horloge, services, sources winget
+# ============================================================
+
+function Test-CSystemClockHealth {
+    # Une horloge fausse fait echouer la validation des certificats TLS
+    # des sources winget / Microsoft Store (0x8A15005E).
+    try {
+        $w32Time = Get-Service -Name 'w32time' -ErrorAction SilentlyContinue
+        if ($null -ne $w32Time -and $w32Time.Status -ne 'Running') {
+            try {
+                Start-Service -Name 'w32time' -ErrorAction Stop
+                Write-Log 'Service w32time démarré' 'OK'
+            }
+            catch {
+                Write-Log "Service w32time non démarré : $($_.Exception.Message)" 'WARN'
+            }
+        }
+        $null = & w32tm.exe /resync /force 2>&1
+        Write-Log 'Synchronisation horloge tentée (w32tm /resync /force)' 'INFO'
+    }
+    catch {
+        Write-Log "Contrôle horloge impossible : $($_.Exception.Message)" 'WARN'
+    }
+}
+
+function Test-WingetRequiredServices {
+    foreach ($name in @('InstallService', 'DoSvc', 'wuauserv')) {
+        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($null -eq $svc) {
+            Write-Log "Service $name introuvable sur ce poste" 'WARN'
+            continue
+        }
+        Write-Log "Service $name : $($svc.Status) / $($svc.StartType)" 'INFO'
+        if ($svc.Status -ne 'Running' -and $svc.StartType -ne 'Disabled') {
+            try {
+                Start-Service -Name $name -ErrorAction Stop
+                Write-Log "Service $name démarré" 'OK'
+            }
+            catch {
+                Write-Log "Service $name non démarré : $($_.Exception.Message)" 'WARN'
+            }
+        }
+    }
+}
+
+function Repair-WingetSources {
+    param([switch]$AllowPinBypass)
+
+    Test-WingetAvailable
+
+    $null = Invoke-LoggedCommand -FilePath 'winget.exe' -Arguments @('source', 'list')
+    $update = Invoke-LoggedCommand -FilePath 'winget.exe' -Arguments @('source', 'update')
+
+    if ($update.ExitCode -ne 0) {
+        Write-Log 'Mise à jour des sources échouée ; tentative winget source reset --force' 'WARN'
+        $null = Invoke-LoggedCommand -FilePath 'winget.exe' -Arguments @('source', 'reset', '--force')
+        $null = Invoke-LoggedCommand -FilePath 'winget.exe' -Arguments @('source', 'update')
+    }
+
+    if ($AllowPinBypass) {
+        # Contournement PONCTUEL du certificate pinning en réseau avec
+        # inspection TLS. A refermer après le déploiement :
+        # winget settings --disable BypassCertificatePinningForMicrosoftStore
+        $null = Invoke-LoggedCommand -FilePath 'winget.exe' -Arguments @(
+            'settings', '--enable', 'BypassCertificatePinningForMicrosoftStore'
+        )
+        Write-Log 'Contournement temporaire du pinning certificat Microsoft Store activé' 'WARN'
+    }
+}
+
+function Install-WingetPackageWithRetry {
     param(
         [Parameter(Mandatory = $true)][string]$PackageId,
-        [ValidateSet('winget', 'msstore')][string]$Source = 'winget'
+        [ValidateSet('winget', 'msstore')][string]$Source = 'winget',
+        [int]$MaxRetries = 2
     )
 
-    $Result = Invoke-LoggedCommand -FilePath 'winget.exe' -Arguments @(
-        'install', '--id', $PackageId, '-e', '--source', $Source, '--silent',
-        '--accept-package-agreements', '--accept-source-agreements',
-        '--disable-interactivity'
-    )
+    $attempt = 0
+    $pinBypassed = $false
 
-    if ($Result.ExitCode -ne 0) {
-        throw "Échec de l'installation du package $PackageId (code $($Result.ExitCode))"
+    while ($attempt -lt $MaxRetries) {
+        $attempt++
+        try {
+            $result = Invoke-LoggedCommand -FilePath 'winget.exe' -Arguments @(
+                'install', '--id', $PackageId, '-e', '--source', $Source, '--silent',
+                '--accept-package-agreements', '--accept-source-agreements',
+                '--disable-interactivity'
+            )
+        }
+        catch {
+            Write-Log "Commande winget indisponible pour $PackageId : $($_.Exception.Message)" 'WARN'
+            return $false
+        }
+
+        if ($result.ExitCode -eq 0) {
+            Write-Log "$PackageId installé (source $Source)" 'OK'
+            return $true
+        }
+
+        $certIssue = ($result.OutputText -match '0x8a15005e')
+        if ($certIssue -and -not $pinBypassed) {
+            Write-Log "Source $Source rejetée (0x8a15005e) : contournement pinning puis nouvelle tentative" 'WARN'
+            Repair-WingetSources -AllowPinBypass
+            $pinBypassed = $true
+            Start-Sleep -Seconds 2
+            continue
+        }
+
+        Write-Log "Échec $PackageId (tentative $attempt/$MaxRetries, code $($result.ExitCode))" 'WARN'
+        if ($attempt -lt $MaxRetries) { Start-Sleep -Seconds 5 }
     }
-    Write-Log "$PackageId installé" 'OK'
+
+    return $false
 }
 
 # ============================================================
@@ -164,7 +269,11 @@ function Test-AppxPackageInstalled {
     return $false
 }
 
-function Install-LenovoCommercialVantage {
+# ============================================================
+# LENOVO
+# Commercial Vantage = OPTIONNEL (best-effort, jamais bloquant)
+# ============================================================
+function Install-LenovoCommercialVantageBestEffort {
     $Patterns = @(
         'E046963F.LenovoSettingsforEnterprise*',
         'E046963F.LenovoCompanion*',
@@ -173,18 +282,34 @@ function Install-LenovoCommercialVantage {
     )
 
     if (Test-AppxPackageInstalled -NamePatterns $Patterns) {
-        Write-Log 'Lenovo Vantage ou Lenovo Commercial Vantage est déjà installé' 'OK'
+        Write-Log 'Lenovo Vantage ou Commercial Vantage est déjà installé' 'OK'
         return
     }
 
-    Write-Log 'Lenovo Commercial Vantage absent : installation depuis Microsoft Store' 'WARN'
-    Test-WingetAvailable
-    Install-WingetPackage -PackageId '9NR5B8GVVM13' -Source 'msstore'
+    Write-Log 'Commercial Vantage absent : tentative best-effort depuis Microsoft Store (non bloquant)' 'WARN'
 
-    if (-not (Test-AppxPackageInstalled -NamePatterns $Patterns)) {
-        throw 'Lenovo Commercial Vantage reste introuvable après installation'
+    try {
+        Test-CSystemClockHealth
+        Test-WingetRequiredServices
+        Repair-WingetSources
+
+        $ok = Install-WingetPackageWithRetry -PackageId '9NR5B8GVVM13' -Source 'msstore' -MaxRetries 2
+        if (-not $ok) {
+            Write-Log 'Commercial Vantage non installé (source msstore indisponible) : poursuite avec System Update' 'WARN'
+            return
+        }
+
+        if (Test-AppxPackageInstalled -NamePatterns $Patterns) {
+            Write-Log 'Lenovo Commercial Vantage vérifié après installation' 'OK'
+        }
+        else {
+            Write-Log 'Package signalé installé mais AppX introuvable : poursuite avec System Update' 'WARN'
+        }
     }
-    Write-Log 'Lenovo Commercial Vantage vérifié après installation' 'OK'
+    catch {
+        # Composant optionnel : ne jamais faire échouer le script sur Vantage
+        Write-Log "Tentative Vantage interrompue (non bloquante) : $($_.Exception.Message)" 'WARN'
+    }
 }
 
 function Get-LenovoSystemUpdatePath {
@@ -198,22 +323,95 @@ function Get-LenovoSystemUpdatePath {
     return $null
 }
 
-function Install-LenovoSystemUpdate {
+function Copy-LenovoInstallerFromSource {
+    # Copie paresseuse : uniquement sur un poste Lenovo qui en a besoin.
+    # Retourne le chemin local de l'installeur, ou $null.
+    param([Parameter(Mandatory = $true)][string]$CGlobalPath)
+
+    $sourceDir = Join-Path $CGlobalPath 'tools\lenovo'
+    if (-not (Test-Path -LiteralPath $sourceDir)) { return $null }
+
+    $installer = Get-ChildItem -Path $sourceDir -Filter 'system_update_*.exe' `
+        -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+    if ($null -eq $installer) { return $null }
+
+    $cacheDir = 'C:\_CGLOBAL\Installers\lenovo'
+    New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+    $target = Join-Path $cacheDir $installer.Name
+    Copy-Item -LiteralPath $installer.FullName -Destination $target -Force
+    Write-Log "Installeur tvsu copié depuis le support source : $($installer.Name)" 'INFO'
+    return $target
+}
+
+function Install-LenovoSystemUpdateRobust {
     $TvsuPath = Get-LenovoSystemUpdatePath
     if ($null -ne $TvsuPath) {
         Write-Log "Lenovo System Update déjà installé : $TvsuPath" 'OK'
         return $TvsuPath
     }
 
-    Write-Log 'Lenovo System Update absent : installation via Winget' 'WARN'
-    Test-WingetAvailable
-    Install-WingetPackage -PackageId 'Lenovo.SystemUpdate'
-    $TvsuPath = Get-LenovoSystemUpdatePath
-    if ($null -eq $TvsuPath) {
-        throw 'tvsu.exe introuvable après installation de Lenovo System Update'
+    # Voie 1 : installeur déjà présent dans le miroir local
+    # C:\_CGLOBAL\Installers\lenovo\system_update_*.exe (Inno Setup, silence officiel Lenovo)
+    $installerRoot = 'C:\_CGLOBAL\Installers\lenovo'
+    $installerPath = $null
+
+    $mirrorInstaller = Get-ChildItem -Path $installerRoot -Filter 'system_update_*.exe' `
+        -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1
+    if ($null -ne $mirrorInstaller) {
+        $installerPath = $mirrorInstaller.FullName
     }
-    Write-Log "Lenovo System Update installé : $TvsuPath" 'OK'
-    return $TvsuPath
+
+    # Voie 1bis : copie paresseuse depuis le support source (USB / partage).
+    # Ce bloc n'est atteint que sur poste Lenovo ; aucun fichier copié sur Dell.
+
+	if ($null -eq $installerPath) {
+		$mediaRoot = Get-CGlobalMediaRoot
+		if ($null -ne $mediaRoot) {
+        $installerPath = Copy-LenovoInstallerFromSource -CGlobalPath $mediaRoot
+		}
+	}
+
+    if ($null -ne $installerPath) {
+        Write-Log "Installeur tvsu utilisé : $installerPath" 'INFO'
+        $proc = Start-Process -FilePath $installerPath `
+            -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' `
+            -Wait -PassThru -NoNewWindow
+        Write-Log "Installeur tvsu code de sortie : $($proc.ExitCode)" 'INFO'
+
+        $TvsuPath = Get-LenovoSystemUpdatePath
+        if ($null -ne $TvsuPath) {
+            Write-Log "Lenovo System Update installé hors-ligne : $TvsuPath" 'OK'
+            return $TvsuPath
+        }
+        Write-Log 'Installeur tvsu n a pas produit tvsu.exe ; bascule sur winget' 'WARN'
+    }
+
+    # Voie 2 : winget source winget (insensible à la panne msstore 0x8A15005E)
+    try {
+        Test-WingetAvailable
+        Test-CSystemClockHealth
+        Test-WingetRequiredServices
+        Repair-WingetSources
+
+        $ok = Install-WingetPackageWithRetry -PackageId 'Lenovo.SystemUpdate' -Source 'winget' -MaxRetries 2
+        if ($ok) {
+            Start-Sleep -Seconds 5
+            $TvsuPath = Get-LenovoSystemUpdatePath
+            if ($null -ne $TvsuPath) {
+                Write-Log "Lenovo System Update installé via winget : $TvsuPath" 'OK'
+                return $TvsuPath
+            }
+        }
+    }
+    catch {
+        Write-Log "Voie winget indisponible : $($_.Exception.Message)" 'WARN'
+    }
+
+    throw 'tvsu.exe introuvable après installeur local/source et winget Lenovo.SystemUpdate'
 }
 
 function Set-LenovoSystemUpdatePolicy {
@@ -268,8 +466,8 @@ function Invoke-LenovoUpdates {
         [ValidateSet('ALL', 'NO_FORCED_REBOOT')][string]$UpdateMode
     )
 
-    Install-LenovoCommercialVantage
-    $TvsuPath = Install-LenovoSystemUpdate
+    Install-LenovoCommercialVantageBestEffort
+    $TvsuPath = Install-LenovoSystemUpdateRobust
     Set-LenovoSystemUpdatePolicy -UpdateMode $UpdateMode
     Disable-LenovoAutomaticScheduler
 
@@ -286,6 +484,9 @@ function Invoke-LenovoUpdates {
     }
 }
 
+# ============================================================
+# DELL
+# ============================================================
 function Get-DellCommandUpdatePath {
     $Paths = @(
         'C:\Program Files\Dell\CommandUpdate\dcu-cli.exe',
@@ -304,9 +505,21 @@ function Install-DellCommandUpdate {
         return $DcuPath
     }
 
-    Test-WingetAvailable
-    Write-Log 'Dell Command Update absent : installation via Winget' 'WARN'
-    Install-WingetPackage -PackageId 'Dell.CommandUpdate'
+    Write-Log 'Dell Command Update absent : installation via Winget (source winget)' 'WARN'
+
+    try {
+        Test-CSystemClockHealth
+        Test-WingetRequiredServices
+        Repair-WingetSources
+    }
+    catch {
+        Write-Log "Pré-flight winget indisponible : $($_.Exception.Message)" 'WARN'
+    }
+
+    $ok = Install-WingetPackageWithRetry -PackageId 'Dell.CommandUpdate' -Source 'winget' -MaxRetries 2
+    if (-not $ok) {
+        throw 'Échec de l installation de Dell Command Update (winget Dell.CommandUpdate)'
+    }
 
     $DcuPath = Get-DellCommandUpdatePath
     if ($null -eq $DcuPath) {

@@ -179,6 +179,65 @@ function Get-CGlobalDecision {
     return $Property.Value
 }
 
+<#
+================================================================================
+ Get-CGlobalMediaRoot.ps1
+ Fonction commune à ajouter à CGLOBAL.Common.psm1 (convention Get-CGlobal*).
+
+ Remplace les fonctions Get-UsbCGlobalPath dupliquées des scripts 15, 16 et 20,
+ et la fonction Get-CGlobalUsbRoot du script 19. Retourne le dossier _CGLOBAL
+ de la clé USB de déploiement, ou $null (repli local C:\_CGLOBAL ou en ligne).
+
+ Le kit est toujours lancé depuis la clé USB : aucun lecteur réseau n'est
+ recherché (DriveType=4 exclu).
+
+ Ordre de priorité :
+   1. Variable d'environnement CGLOBAL_USB (posée par Run_Selective.cmd,
+      détection fiable via %~dp0, sans requête WMI)
+   2. Repli : lecteur amovible (DriveType=2) contenant un dossier _CGLOBAL,
+      uniquement si un module PS1 est lancé manuellement hors du CMD
+
+ Convention projet : UTF-8 avec BOM ; module importé depuis C:\_CGLOBAL\PS1.
+================================================================================
+#>
+
+function Get-CGlobalMediaRoot {
+    <#
+    .SYNOPSIS
+    Dossier _CGLOBAL du support de déploiement, ou $null.
+    #>
+
+    if (-not [string]::IsNullOrWhiteSpace($env:CGLOBAL_USB)) {
+        $envPath = $env:CGLOBAL_USB.TrimEnd('\')
+        if (Test-Path -LiteralPath $envPath) {
+            $withChild = Join-Path $envPath '_CGLOBAL'
+            if (Test-Path -LiteralPath $withChild) {
+                Write-Log "Support source via CGLOBAL_USB : $withChild" 'OK'
+                return $withChild
+            }
+            if ($envPath -like '*\_CGLOBAL') {
+                Write-Log "Support source via CGLOBAL_USB : $envPath" 'OK'
+                return $envPath
+            }
+        }
+    }
+
+    # Repli manuel : clé amovible unique ; aucun lecteur réseau recherché.
+    $drives = Get-CimInstance Win32_LogicalDisk -ErrorAction SilentlyContinue |
+        Where-Object { $_.DriveType -eq 2 }
+
+    foreach ($drive in $drives) {
+        $candidate = Join-Path $drive.DeviceID '_CGLOBAL'
+        if (Test-Path -LiteralPath $candidate) {
+            Write-Log "Support source détecté sur $($drive.DeviceID) : $candidate" 'OK'
+            return $candidate
+        }
+    }
+
+    Write-Log 'Support source _CGLOBAL introuvable (repli local ou en ligne)' 'WARN'
+    return $null
+}
+
 function Show-CGlobalPasswordBox {
     param([string]$Title = 'Définition du mot de passe')
     $Form = New-Object System.Windows.Forms.Form
@@ -319,4 +378,4 @@ function Show-CGlobalInputBox {
     return $null
 }
 
-Export-ModuleMember -Function Get-CGlobalLogFile, Initialize-CGlobalLog, Write-Log, Show-CGlobalPopup, Show-CGlobalInputBox, Get-CGlobalExecutionMode, Get-CGlobalSessionConfig, Get-CGlobalDecision, Show-CGlobalPasswordBox
+Export-ModuleMember -Function Get-CGlobalLogFile, Initialize-CGlobalLog, Write-Log, Show-CGlobalPopup, Show-CGlobalInputBox, Get-CGlobalExecutionMode, Get-CGlobalSessionConfig, Get-CGlobalDecision, Show-CGlobalPasswordBox, Get-CGlobalMediaRoot

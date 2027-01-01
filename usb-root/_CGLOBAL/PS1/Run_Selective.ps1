@@ -191,6 +191,144 @@ function Test-InternetConnection {
 }
 
 # ============================================================
+# Synchronisation horloge - Kit CGLOBAL
+#
+# Comportement :
+#  - Poste joint a un domaine AD : synchronisation hierarchique
+#    NT5DS depuis le controleur de domaine ; aucun serveur NTP
+#    externe force (risque Kerberos / GPO).
+#  - Poste en groupe de travail : serveurs NTP fr.pool.ntp.org ;
+#    repli par entete HTTP "Date" si UDP 123 est bloque.
+#  - Hors connexion : les pairs NTP sont enregistres, la synchro
+#    reelle est reportee ; le deploiement n'est jamais bloque.
+# ============================================================
+
+# ---------- Serveurs NTP retenus ----------
+# Drapeau 0x9 = 0x1 (client NTP) + 0x8 (special poll interval)
+$script:CGlobalNtpPeers = '0.fr.pool.ntp.org,0x9 1.fr.pool.ntp.org,0x9'
+
+function Test-CGlobalDomainJoin {
+    # Retourne $true si le poste est joint a un domaine Active Directory.
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+        if ($cs.PartOfDomain) {
+            return [pscustomobject]@{ Joined = $true; DomainName = [string]$cs.Domain }
+        }
+    }
+    catch {
+        Write-LogSelective "Vérification de jointure de domaine impossible : $($_.Exception.Message)" 'WARN'
+    }
+    return [pscustomobject]@{ Joined = $false; DomainName = $null }
+}
+
+function Restart-CGlobalW32TimeService {
+    # w32time peut etre désactive sur une image neuve : démarrage automatique puis redémarrage.
+    try {
+        Set-Service -Name w32time -StartupType Automatic -ErrorAction SilentlyContinue
+        Restart-Service -Name w32time -Force -ErrorAction Stop
+    }
+    catch {
+        & net.exe stop w32time 2>$null | Out-Null
+        & net.exe start w32time 2>$null | Out-Null
+    }
+}
+
+function Set-CGlobalClockFromHttpsDate {
+    # Repli lorsque UDP 123 (NTP) est bloqué : lit l'entête HTTP Date
+    # et corrige l'horloge locale si l'écart est >= 5 secondes.
+    $fallbackUrls = @(
+        'https://www.microsoft.com',
+        'https://download.microsoft.com',
+        'https://www.google.com'
+    )
+    foreach ($url in $fallbackUrls) {
+        try {
+            $resp = Invoke-WebRequest -Uri $url -Method Head -UseBasicParsing -TimeoutSec 8 -ErrorAction Stop
+            $dateHeader = $resp.Headers['Date']
+            if ([string]::IsNullOrWhiteSpace($dateHeader)) { continue }
+
+            $webUtc = [DateTime]::Parse($dateHeader).ToUniversalTime()
+            $localUtc = (Get-Date).ToUniversalTime()
+            $delta = $webUtc - $localUtc
+
+            if ([Math]::Abs($delta.TotalSeconds) -ge 5) {
+                Set-Date -Adjust $delta -ErrorAction Stop
+                Write-LogSelective "Horloge corrigée via l'entête HTTP Date (écart avant correction : $([math]::Round($delta.TotalSeconds,1)) s)" 'OK'
+            }
+            else {
+                Write-LogSelective "Horloge déjà proche de l'heure réseau (écart $([math]::Abs($delta.TotalSeconds)) s)" 'OK'
+            }
+            return $true
+        }
+        catch {
+            # URL de repli suivante
+        }
+    }
+    return $false
+}
+
+function Sync-CGlobalClock {
+    # Synchronise l'horloge du poste. Retourne $true si l'heure est à jour, $false sinon.
+    # N'est jamais bloquant : en cas d'échec, un WARN est journalise et le déploiement suit.
+
+    $join = Test-CGlobalDomainJoin
+
+    if ($join.Joined) {
+        # ---- Cas 1 : poste joint au domaine ----
+        # NT5DS : le poste s'appuie sur le controleur de domaine de son site,
+        # puis sur le PDC émuleur du domaine racine de forêt.
+        Write-LogSelective "Poste joint au domaine '$($join.DomainName)' : synchronisation hiérarchique NT5DS (contrôleur de domaine)" 'INFO'
+
+        $typeValue = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' -Name Type -ErrorAction SilentlyContinue).Type
+        if ($typeValue -and $typeValue -ne 'NT5DS') {
+            Write-LogSelective "Attention : Type w32time = '$typeValue' au lieu de NT5DS ; la GPO de domaine doit restaurer la source AD (aucune forcée par le kit)" 'WARN'
+        }
+
+        & w32tm.exe /config /syncfromflags:domhier /update 2>&1 | Out-Null
+        Restart-CGlobalW32TimeService
+        $null = & w32tm.exe /resync /force 2>&1
+
+        if ($LASTEXITCODE -eq 0) {
+            $status = (& w32tm.exe /query /status 2>&1 | Out-String)
+            $sourceLine = ($status -split "`r?`n" | Where-Object { $_ -match 'Source|Source ID' } | Select-Object -First 1)
+            Write-LogSelective "Synchronisation AD réussie. $($sourceLine.Trim())" 'OK'
+            return $true
+        }
+
+        Write-LogSelective "Resync AD impossible (code $LASTEXITCODE) : contrôleur de domaine inaccessible hors ligne ; l'horloge sera prise en charge au domaine" 'WARN'
+        return $false
+    }
+
+    # ---- Cas 2 : poste en groupe de travail ----
+    if (-not (Test-InternetConnection -Silent)) {
+        # Enregistrer quand même la liste de pairs : la synchronisation réelle
+        # (UDP 123) sera tenté dès le prochain acces réseau. Le déploiement n'est jamais bloqué par l'absence d'Internet.
+        & w32tm.exe /config "/manualpeerlist:$script:CGlobalNtpPeers" /syncfromflags:manual /reliable:yes /update 2>&1 | Out-Null
+        Write-LogSelective "Pas de connexion Internet : serveurs NTP enregistrés, synchronisation reportée au prochain accès réseau (horloge locale conservée)" 'WARN'
+        return $false
+    }
+
+    Write-LogSelective "Poste en groupe de travail : configuration des serveurs NTP $script:CGlobalNtpPeers" 'INFO'
+
+    & w32tm.exe /config "/manualpeerlist:$script:CGlobalNtpPeers" /syncfromflags:manual /reliable:yes /update 2>&1 | Out-Null
+    Restart-CGlobalW32TimeService
+    $null = & w32tm.exe /resync /force 2>&1
+
+    if ($LASTEXITCODE -eq 0) {
+        $status = (& w32tm.exe /query /status 2>&1 | Out-String)
+        $sourceLine = ($status -split "`r?`n" | Where-Object { $_ -match 'Source' } | Select-Object -First 1)
+        Write-LogSelective "Synchronisation NTP réussie. $($sourceLine.Trim())" 'OK'
+        return $true
+    }
+
+    Write-LogSelective "Échec de la resync NTP (code $LASTEXITCODE) : UDP 123 probablement filtré par le réseau ; tentative de repli HTTP" 'WARN'
+    if (Set-CGlobalClockFromHttpsDate) { return $true }
+
+    Write-LogSelective "Repli horaire indisponible : vérifier manuellement l'horloge avant winget / Store (erreur 0x8A15005E possible)" 'WARN'
+    return $false
+}
+
+# ============================================================
 # Wi-Fi invite du bureau : SSID + mot de passe charges depuis wifi.secret
 # Format obligatoire de <LettreDeLaCleUSB>:\_CGLOBAL\wifi.secret :
 #   ligne 1 = SSID
@@ -927,6 +1065,14 @@ $BtnExecuter.Add_Click({
                 }
             }
         }
+    }
+
+    # --- Synchronisation de l'horloge avant les scripts Internet ---
+    try {
+        $null = Sync-CGlobalClock
+    }
+    catch {
+        Write-LogSelective "Bloc de synchronisation horaire en échec : $($_.Exception.Message)" 'WARN'
     }
 
     # --- Désactiver les controles pendant l'exécution ---

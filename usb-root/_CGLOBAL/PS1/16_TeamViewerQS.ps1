@@ -28,22 +28,7 @@ $MinValidSizeBytes = 1048576  # 1 MB
 # ------------------------------------------------------------------
 
 function Get-UsbCGlobalPath {
-    $UsbDrives = Get-CimInstance Win32_LogicalDisk |
-        Where-Object {
-            $_.DriveType -eq 2
-        }
-
-    foreach ($Drive in $UsbDrives) {
-        $Candidate = Join-Path $Drive.DeviceID "_CGLOBAL"
-
-        if (Test-Path $Candidate) {
-            Write-Log "Clé USB détectée : $Candidate" "OK"
-            return $Candidate
-        }
-    }
-
-    Write-Log "Clé USB _CGLOBAL introuvable" "WARN"
-    return $null
+	return (Get-CGlobalMediaRoot)
 }
 
 # ------------------------------------------------------------------
